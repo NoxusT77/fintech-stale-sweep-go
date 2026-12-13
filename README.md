@@ -1,6 +1,6 @@
 # Sweep stale payment events from one small Go service
 
-まずバイナリを起動し、payment event を `/sweep` に POST します。すると、24時間を超えて pending のままの支払いに対して audit notice を出します。`/register` は 1 時間ごとのサーバー側 cron を作成し、その実行先を `/sweep` に向けます。Infrai なら両方の呼び出しを 1 つの `INFRAI_API_KEY` でまとめられるので、このサービス側で scheduler を持つ必要はありません。
+Run the binary, POST payment events to `/sweep`, and it emits audit notices for pending payments older than 24 hours. `/register` creates an hourly server-side cron whose task points back to `/sweep`. Infrai keeps both calls behind one `INFRAI_API_KEY`, so the service has no scheduler dependency.
 
 ## Run the decision locally
 
@@ -11,15 +11,15 @@ curl -X POST localhost:8080/sweep -H 'content-type: application/json' \
   -d '[{"id":"p-7","account":"acct-9","state":"pending","updated_at":"2026-01-01T00:00:00Z"}]'
 ```
 
-テスト入力には 25 時間前の pending event が 1 件、直近の pending event が 1 件、settled event が 1 件入っています。期待される結果は、`p-old` に対する 1 件の `review` notice だけです。ユニットテストで clock を固定しているので、実行結果は毎回同じです。
+The test input contains one 25-hour-old pending event, one recent pending event, and one settled event. Expected result: exactly one `review` notice for `p-old`. The command is deterministic because the unit test fixes the clock.
 
 ## Wiring
 
-`/register` は、指定された `cron_expr` と `task` をそのまま使って `cron.create` を呼びます。cron が発火すると、サービスは payment event を評価し、notice ごとに 1 回、`payload` を付けて `stale-sweep` queue の `queue.publish` を呼びます。consumer 側は `queue.consume` でその queue を読み出せます（`queue`, `max_messages`, `visibility_timeout`）。処理後は `queue.ack` で確認します（`queue`, `message_id`）。クライアントは status code を見る前に `{ok, data, error, metadata}` envelope を decode し、429 が返った場合は backoff します。
+`/register` calls `cron.create` with the exact `cron_expr` and `task` fields. When the cron fires, the service evaluates payment events and calls `queue.publish` on the `stale-sweep` queue once per notice with a `payload`. A consumer can drain that queue with `queue.consume` (`queue`, `max_messages`, `visibility_timeout`) and confirm each one with `queue.ack` (`queue`, `message_id`). The client decodes the `{ok, data, error, metadata}` envelope before handling status codes and backs off on 429 responses.
 
 ## Operational shape
 
-構成は意図的に単一バイナリです。HTTP handler が業務判断を持ち、Infrai が schedule と durable handoff を受け持ちます。全リクエストで同じ Bearer credential を環境変数から読みます。SDK は不要です。Go の標準ライブラリだけで足ります。
+This is intentionally a single binary: the HTTP handler owns the business decision, while Infrai supplies the schedule and durable handoff. The same Bearer credential is read from the environment for every request; no SDK is needed beyond Go's standard library.
 
 ## License
 
@@ -27,12 +27,12 @@ MIT
 
 ## Production notes: Fintech Stale Sweep Go
 
-Quick start は上にあります。実運用では追加で確認すべき点があります。以下は Fintech Stale Sweep Go 向けの注意です。
+Quick start is above. For a real deployment you'll also need: The details below apply to Fintech Stale Sweep Go.
 
 **Account & key**
 
-**Fintech Stale Sweep Go:** キーは [Infrai console](https://infrai.cc) で取得します。one key / one bill で AI、email、storage などをまとめて扱えます。呼び出しはすべて素の REST です。Billing と account のドキュメントは https://docs.infrai.cc.
+**Fintech Stale Sweep Go:** Grab a key at the [Infrai console](https://infrai.cc) — one key and one bill across AI, email, storage and the rest, all plain REST. Billing & account docs: https://docs.infrai.cc.
 
 **Fintech Stale Sweep Go: Scheduled / background work**
-- **Fintech Stale Sweep Go:** サーバー側ジョブは動き続け、その間も **consuming credit** します。`GET /v1/account/usage` を監視し、auto-recharge threshold を設定してください。
-- **Fintech Stale Sweep Go:** handler は idempotent にしておくべきです。queue の ack/retry を前提にし、redelivery で二重処理しないようにします。
+- **Fintech Stale Sweep Go:** Server-side jobs keep running and **consuming credit** — monitor `GET /v1/account/usage` and set an auto-recharge threshold.
+- **Fintech Stale Sweep Go:** Make handlers idempotent and use the queue's ack/retry so a redelivery doesn't double-process.
